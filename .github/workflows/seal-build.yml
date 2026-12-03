@@ -1,0 +1,146 @@
+# Authored by agentic-sealer: jetty.project 9.4.x has no GitHub Actions build/test
+# workflow; upstream CI is the root Jenkinsfile (mavenBuild "clean install" on
+# jdk8 / jdk11 / jdk17). This mirrors it for the jetty-util-ajax module (+ its
+# in-reactor upstream jetty-util), with lint/licence/static-analysis gates off.
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Surefire -Dtest selector for jetty-util-ajax; empty runs the full suite"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    name: build-test (JDK ${{ matrix.jdk }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        jdk: ["8", "11", "17"]
+    env:
+      MAVEN_VERSION: 3.9.11
+      MAVEN_OPTS: -Xms2g -Xmx4g -Djava.awt.headless=true
+      JAVA_TOOL_OPTIONS: -XX:-UseContainerSupport
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.jdk }}
+          cache: maven
+
+      - name: Cache Maven distribution
+        id: mvn-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/apache-maven-${{ env.MAVEN_VERSION }}
+          key: apache-maven-${{ env.MAVEN_VERSION }}-${{ runner.os }}
+
+      - name: Install Maven ${{ env.MAVEN_VERSION }}
+        if: steps.mvn-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL "https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz" -o /tmp/maven.tgz
+          tar -xzf /tmp/maven.tgz -C "$HOME"
+
+      - name: Put Maven on PATH
+        run: |
+          echo "$HOME/apache-maven-${MAVEN_VERSION}/bin" >> "$GITHUB_PATH"
+
+      - name: Build and test jetty-util-ajax
+        run: |
+          MVN_ARGS="-V -B -e --no-transfer-progress -Dunix.socket.tmp=/tmp/unixsocket \
+            -Dcheckstyle.skip=true -Dlicense.skip=true -Denforcer.skip=true -Dspotbugs.skip=true \
+            -Dmaven.javadoc.skip=true -Dgpg.skip=true"
+          if [ "${{ matrix.jdk }}" != "8" ]; then
+            # Jenkinsfile jdk11/jdk17 stages build with -Djacoco.skip=true
+            MVN_ARGS="$MVN_ARGS -Djacoco.skip=true"
+          fi
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            mvn $MVN_ARGS clean install -pl jetty-util-ajax -am -DskipTests
+            mvn $MVN_ARGS test -pl jetty-util-ajax -Dtest='${{ inputs.test-filter }}' -Dsurefire.failIfNoSpecifiedTests=false
+          else
+            mvn $MVN_ARGS clean install -pl jetty-util-ajax -am
+          fi
+
+      - name: Test summary
+        if: always()
+        shell: python
+        run: |
+          import glob, os, re, xml.etree.ElementTree as ET
+          from collections import OrderedDict
+
+          def source_reason(classname, method):
+              # Surefire gives no message for a failed JUnit assumption; print the
+              # skipping source line (assume*/@Disabled*/@Enabled*) instead.
+              path = classname.split("$")[0].replace(".", "/") + ".java"
+              hits = glob.glob("**/src/test/java/" + path, recursive=True)
+              if not hits:
+                  return "no message"
+              lines = open(hits[0], encoding="utf-8", errors="replace").read().splitlines()
+              for i, l in enumerate(lines):
+                  if re.search(r"\b(void|Stream<?.*>?|Iterable<?.*>?)\s+" + re.escape(method) + r"\s*\(", l):
+                      window = list(range(max(0, i - 6), i)) + list(range(i, min(len(lines), i + 25)))
+                      for j in window:
+                          s = lines[j].strip()
+                          if re.search(r"assume|Assum|@Disabled|@Enabled", s) and not s.startswith("import"):
+                              why = f"{hits[0]}:{j+1}: {s}"
+                              m = re.search(r"assume\w*\(\s*(\w+)\s*\)", s)
+                              if m:
+                                  for k, d in enumerate(lines):
+                                      if re.search(r"\b" + m.group(1) + r"\s*=", d):
+                                          why += f"  [{hits[0]}:{k+1}: {d.strip()}]"
+                                          break
+                              return why
+                      break
+              return "no message"
+
+          totals = {}
+          skipped = OrderedDict()
+          for f in sorted(glob.glob("**/target/surefire-reports/TEST-*.xml", recursive=True)):
+              mod = f.split("/target/")[0]
+              root = ET.parse(f).getroot()
+              t = totals.setdefault(mod, [0, 0, 0, 0])
+              for tc in root.iter("testcase"):
+                  t[0] += 1
+                  if tc.find("failure") is not None:
+                      t[1] += 1
+                  elif tc.find("error") is not None:
+                      t[2] += 1
+                  elif tc.find("skipped") is not None:
+                      t[3] += 1
+                      method = tc.get("name").split("(")[0].split("[")[0]
+                      msg = (tc.find("skipped").get("message") or "").strip()
+                      msg = msg.splitlines()[0][:200] if msg else source_reason(tc.get("classname"), method)
+                      key = (f"{tc.get('classname')}#{method}", msg)
+                      skipped[key] = skipped.get(key, 0) + 1
+          print("==== Surefire results (per module) ====")
+          g = [0, 0, 0, 0]
+          for mod, (n, fl, er, sk) in totals.items():
+              print(f"MODULE {mod}: tests={n} passed={n-fl-er-sk} failures={fl} errors={er} skipped={sk}")
+              g = [a + b for a, b in zip(g, (n, fl, er, sk))]
+          print(f"TOTAL: tests={g[0]} passed={g[0]-g[1]-g[2]-g[3]} failures={g[1]} errors={g[2]} skipped={g[3]}")
+          print("==== Skipped tests (with reason; parameterized cases grouped) ====")
+          for (test, msg), n in skipped.items():
+              print(f"SKIPPED {test} x{n}: {msg}")
+              if test.endswith("ResourceTest#testResourceContent"):
+                  print("  note: by design - only the scenarios() rows that declare expected content run this check; "
+                        "rows without content (directories, existence-only resources) are covered by the other ResourceTest methods.")
+              if test.endswith("URLEncodedTest#testCharsetViaSystemProperty"):
+                  print("  note: upstream gate is @EnabledIfSystemProperty(matches=\"\\\\p{Alnum}\"), a full match of ONE "
+                        "alphanumeric char, so no real charset name (e.g. ISO-8859-1) can enable it; setting the property "
+                        "JVM-wide would also change UrlEncoded's static default charset for every other jetty-util test.")
+          if not skipped:
+              print("none")
+
+      - name: Upload jar
+        if: matrix.jdk == '8'
+        uses: actions/upload-artifact@v4
+        with:
+          name: jetty-util-ajax-jar
+          path: jetty-util-ajax/target/jetty-util-ajax-9.4.58.v20250814.jar
+          if-no-files-found: error
