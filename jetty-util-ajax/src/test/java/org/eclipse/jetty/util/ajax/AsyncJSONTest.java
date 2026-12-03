@@ -20,6 +20,7 @@ package org.eclipse.jetty.util.ajax;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -36,6 +37,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -70,6 +72,160 @@ public class AsyncJSONTest
             }
         });
         assertTrue(parser.isEmpty());
+    }
+
+    private static String repeat(String string, int count)
+    {
+        return String.join("", Collections.nCopies(count, string));
+    }
+
+    @ParameterizedTest
+    @MethodSource("invalidJSONMessages")
+    public void testInvalidJSONMessage(boolean detailed, List<String> chunks, String expectedMessage, String expectedJSON)
+    {
+        AsyncJSON.Factory factory = new AsyncJSON.Factory();
+        factory.setDetailedParseException(detailed);
+        factory.setNestingMaxDepth(4);
+        AsyncJSON parser = factory.newAsyncJSON();
+
+        IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () ->
+        {
+            for (String chunk : chunks)
+            {
+                parser.parse(chunk.getBytes(UTF_8));
+            }
+            parser.complete();
+        });
+        assertTrue(parser.isEmpty());
+
+        assertEquals(expectedMessage + System.lineSeparator() + expectedJSON, failure.getMessage());
+    }
+
+    public static List<Object[]> invalidJSONMessages()
+    {
+        // The error is at index 101.
+        String longJSON = "[" + repeat("1,", 50) + "x" + repeat(",1", 50) + "]";
+
+        List<Object[]> result = new ArrayList<>();
+
+        // Less than 32 bytes before and after the error.
+        result.add(new Object[]{false, Collections.singletonList("[1,x]"), "unrecognized JSON value", "[1,<x>]"});
+        result.add(new Object[]{true, Collections.singletonList("[1,x]"), "unrecognized JSON value", "[1,<x>]"});
+        result.add(new Object[]{false, Collections.singletonList("x"), "unrecognized JSON value", "<x>"});
+        result.add(new Object[]{false, Collections.singletonList("{}      x  "), "invalid character after JSON data", "{}      <x>  "});
+        result.add(new Object[]{false, Collections.singletonList("{\"a\":1   x}"), "invalid object field", "{\"a\":1   <x>}"});
+        // More than 32 bytes before and after the error.
+        result.add(new Object[]{false, Collections.singletonList(longJSON), "unrecognized JSON value",
+            longJSON.substring(0, 32) + "..." + longJSON.substring(69, 101) +
+            "<x>" +
+            longJSON.substring(102, 134) + "..." + longJSON.substring(171)});
+        // 37 bytes before the error: 32 near the error, 3 replaced by the ellipsis, 2 far from the error.
+        String before37 = "[" + repeat("1,", 18) + "x]";
+        result.add(new Object[]{false, Collections.singletonList(before37), "unrecognized JSON value",
+            before37.substring(0, 2) + "..." + before37.substring(5, 37) + "<x>]"});
+        // 36 bytes before the error: 32 near the error, 3 replaced by the ellipsis, 1 far from the error.
+        String before36 = "[" + repeat("1,", 17) + "1x]";
+        result.add(new Object[]{false, Collections.singletonList(before36), "unrecognized JSON value",
+            before36.substring(0, 1) + "..." + before36.substring(4, 36) + "<x>]"});
+        // 35 bytes before the error: the ellipsis would not save anything.
+        String before35 = "[" + repeat("1,", 17) + "x]";
+        result.add(new Object[]{false, Collections.singletonList(before35), "unrecognized JSON value",
+            before35.substring(0, 35) + "<x>]"});
+        // 37 bytes after the error: 32 near the error, 3 replaced by the ellipsis, 2 far from the error.
+        String after37 = "[x" + repeat(",1", 18) + "]";
+        result.add(new Object[]{false, Collections.singletonList(after37), "unrecognized JSON value",
+            "[<x>" + after37.substring(2, 34) + "..." + after37.substring(37)});
+        // 36 bytes after the error: 32 near the error, 3 replaced by the ellipsis, 1 far from the error.
+        String after36 = "[x" + repeat(",1", 17) + "]]";
+        result.add(new Object[]{false, Collections.singletonList(after36), "unrecognized JSON value",
+            "[<x>" + after36.substring(2, 34) + "..." + after36.substring(37)});
+        // 35 bytes after the error: the ellipsis would not save anything.
+        String after35 = "[x" + repeat(",1", 17) + "]";
+        result.add(new Object[]{false, Collections.singletonList(after35), "unrecognized JSON value",
+            "[<x>" + after35.substring(2)});
+        // Detailed does not elide.
+        result.add(new Object[]{true, Collections.singletonList(longJSON), "unrecognized JSON value",
+            longJSON.substring(0, 101) + "<x>" + longJSON.substring(102)});
+        // Multiple chunks: detailed reports all chunks, non-detailed only the last.
+        result.add(new Object[]{true, Arrays.asList("[1,", "2,x]"), "unrecognized JSON value", "[1,2,<x>]"});
+        result.add(new Object[]{false, Arrays.asList("[1,", "2,x]"), "unrecognized JSON value", "2,<x>]"});
+        result.add(new Object[]{true, Arrays.asList("[[", "[[", "["), "max nesting depth 4 exceeded", "[[[[<[>"});
+        result.add(new Object[]{true, Arrays.asList("[1,", "2, ", "3,", "4,", "x]"), "unrecognized JSON value", "[1,2, 3,4,<x>]"});
+        // Incomplete JSON, the error is at the end.
+        result.add(new Object[]{true, Arrays.asList("[1,", "2,3456"), "incomplete JSON", "[1,2,345<6>"});
+        result.add(new Object[]{false, Arrays.asList("[1,", "2,3456"), "incomplete JSON", "<>"});
+
+        return result;
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"[", "{\"a\":", "[{\"a\":", "{\"a\":["})
+    public void testDeeplyNestedJSONIsRejected(String open)
+    {
+        byte[] bytes = repeat(open, 300_000).getBytes(UTF_8);
+        AsyncJSON parser = newAsyncJSON();
+
+        assertThrows(IllegalArgumentException.class, () -> parser.parse(ByteBuffer.wrap(bytes)));
+        assertTrue(parser.isEmpty());
+
+        // The parser is still usable after the failure.
+        assertTrue(parser.parse("{\"a\":1}".getBytes(UTF_8)));
+        assertEquals(Collections.singletonMap("a", 1L), parser.complete());
+    }
+
+    @Test
+    public void testDefaultNestingMaxDepth()
+    {
+        AsyncJSON parser = newAsyncJSON();
+        int max = new AsyncJSON.Factory().getNestingMaxDepth();
+        String objects = repeat("{\"a\":", max) + "1" + repeat("}", max);
+        assertTrue(parser.parse(objects.getBytes(UTF_8)));
+        assertInstanceOf(Map.class, parser.complete());
+        String arrays = repeat("[", max) + repeat("]", max);
+        assertTrue(parser.parse(arrays.getBytes(UTF_8)));
+        assertInstanceOf(List.class, parser.complete());
+
+        assertThrows(IllegalArgumentException.class, () -> parser.parse(("[" + objects + "]").getBytes(UTF_8)));
+        assertThrows(IllegalArgumentException.class, () -> parser.parse(("{\"a\":" + arrays + "}").getBytes(UTF_8)));
+    }
+
+    @Test
+    public void testNestingMaxDepth()
+    {
+        AsyncJSON.Factory factory = new AsyncJSON.Factory();
+        assertEquals(256, factory.getNestingMaxDepth());
+        factory.setNestingMaxDepth(3);
+        AsyncJSON parser = factory.newAsyncJSON();
+
+        assertTrue(parser.parse("[{\"a\":[1]}]".getBytes(UTF_8)));
+        assertEquals(Collections.singletonList(Collections.singletonMap("a", Collections.singletonList(1L))), parser.complete());
+
+        // Sibling containers do not accumulate depth.
+        assertTrue(parser.parse("[[[]],[[]],{\"a\":{\"b\":1},\"c\":[2]},{\"d\":[1]}]".getBytes(UTF_8)));
+        assertInstanceOf(List.class, parser.complete());
+
+        assertThrows(IllegalArgumentException.class, () -> parser.parse("[{\"a\":[[1]]}]".getBytes(UTF_8)));
+        assertTrue(parser.isEmpty());
+        assertThrows(IllegalArgumentException.class, () -> parser.parse("{\"a\":{\"b\":{\"c\":{}}}}".getBytes(UTF_8)));
+        assertTrue(parser.isEmpty());
+
+        // Parse byte by byte, the depth is tracked across chunks.
+        byte[] bytes = "[[[[".getBytes(UTF_8);
+        assertThrows(IllegalArgumentException.class, () ->
+        {
+            for (byte b : bytes)
+            {
+                parser.parse(new byte[]{b});
+            }
+        });
+        assertTrue(parser.isEmpty());
+
+        // After the failures, the depth is back to zero.
+        for (byte b : "[[[]]]".getBytes(UTF_8))
+        {
+            parser.parse(new byte[]{b});
+        }
+        assertEquals(Collections.singletonList(Collections.singletonList(Collections.emptyList())), parser.complete());
     }
 
     @ParameterizedTest(name = "[{index}] ''{0}'' -> ''{1}''")
